@@ -1794,6 +1794,9 @@ struct Plate {
     winrt::weak_ref<wux::FrameworkElement> tray;
     wuxc::Border trayDivider{nullptr};
     wux::FrameworkElement::SizeChanged_revoker traySizeChanged;
+    winrt::weak_ref<wux::FrameworkElement> trayTransformItem;
+    wux::FrameworkElement::LayoutUpdated_revoker trayLayoutUpdated;
+    bool traySlidesWithPanel = false;
     float trayRoom = 0;                    // divider space + tray width, in baseWidth
     float trayLeft = 0;                    // the tray's left edge in the panel, unmagnified
     float trayShiftX = 0, trayShiftY = 0;  // its translation while nothing is magnified
@@ -3508,6 +3511,7 @@ std::pair<wux::FrameworkElement, wux::FrameworkElement> LayOutButtons(
 void NoteIconsMoving();
 void MeasureDockedTray(Plate& p, float pad);
 void PlaceDockedTray(Plate& p);
+void RestoreDockedTrayTransform(Plate& p);
 
 // Re-measures the plate around the icons, as if nothing were magnified.
 void MeasurePlate(Plate& p) {
@@ -3674,6 +3678,7 @@ void EnsurePlate(wux::FrameworkElement const& button) {
 void RemovePlates() {
     for (auto& i : *g_indicators) RemoveDot(i);
     for (auto& p : *g_plates) {
+        Try([&] { RestoreDockedTrayTransform(p); });
         if (p.blurHost) {
             Try([&] { wuxh::ElementCompositionPreview::SetElementChildVisual(p.blurHost, nullptr); });
         }
@@ -4756,8 +4761,8 @@ void FixTrayFrame(wux::FrameworkElement const& el) {
 }
 
 // ---- In the dock (Windows-OCT) ----
-// The tray keeps its own place in the layout, at the right end of the taskbar,
-// and is moved by its visual onto the dock, past a divider after the apps.
+// The tray keeps its Windows layout slot and is moved by its visual onto the
+// dock, past a divider after the apps.
 
 wux::FrameworkElement DockedTrayFor(wux::UIElement const& panel) {
     if (g_settings.tray != Show::Dock || !panel) return nullptr;
@@ -4775,11 +4780,71 @@ float DockedTrayRoom(Plate const& p) {
     return tray ? g_size.dividerSpace + (float)tray.ActualWidth() : 0;
 }
 
+void RestoreDockedTrayTransform(Plate& p) {
+    p.trayLayoutUpdated.revoke();
+    auto item = p.trayTransformItem.get();
+    p.trayTransformItem = nullptr;
+    p.traySlidesWithPanel = false;
+    auto frame = p.frame.get();
+    if (!item || !frame) return;
+    auto visual = wuxh::ElementCompositionPreview::GetElementVisual(item);
+    if (!visual.ParentForTransform()) {
+        visual.ParentForTransform(wuxh::ElementCompositionPreview::GetElementVisual(frame));
+    }
+}
+
+// Windows can compose the tray's slot relative to the outer frame, skipping
+// the intervening layout offsets. Use its regular parent while it is docked.
+void UseDockedTrayLayout(Plate& p, wux::FrameworkElement const& tray, wux::UIElement const& panel) {
+    auto frame = p.frame.get();
+    if (!frame) return;
+    auto frameVisual = wuxh::ElementCompositionPreview::GetElementVisual(frame);
+    if (auto item = p.trayTransformItem.get()) {
+        auto visual = wuxh::ElementCompositionPreview::GetElementVisual(item);
+        if (visual.ParentForTransform() == frameVisual) visual.ParentForTransform(nullptr);
+        return;
+    }
+    wux::FrameworkElement item{nullptr};
+    wuc::Visual itemVisual{nullptr};
+    bool inPanel = false;
+    wux::DependencyObject current = tray;
+    for (; current && current != frame; current = wuxm::VisualTreeHelper::GetParent(current)) {
+        inPanel |= current == panel;
+        if (item) continue;
+        if (auto el = current.try_as<wux::FrameworkElement>()) {
+            auto visual = wuxh::ElementCompositionPreview::GetElementVisual(el);
+            if (visual.ParentForTransform() == frameVisual) {
+                item = el;
+                itemVisual = visual;
+            }
+        }
+    }
+    if (!current || !item) return;
+
+    p.trayTransformItem = winrt::make_weak(item);
+    p.traySlidesWithPanel = inPanel;
+    p.trayLayoutUpdated = frame.LayoutUpdated(
+        winrt::auto_revoke, [item = p.trayTransformItem, frame = p.frame](auto&&, auto&&) {
+            Try([&] {
+                auto el = item.get();
+                auto parent = frame.get();
+                if (!el || !parent) return;
+                auto visual = wuxh::ElementCompositionPreview::GetElementVisual(el);
+                if (visual.ParentForTransform() == wuxh::ElementCompositionPreview::GetElementVisual(parent)) {
+                    visual.ParentForTransform(nullptr);
+                }
+            });
+        });
+    itemVisual.ParentForTransform(nullptr);
+}
+
 void MeasureDockedTray(Plate& p, float pad) {
     auto panel = p.panel.get();
     auto row = p.row.get();
     auto tray = panel ? DockedTrayFor(panel) : nullptr;
+    auto trayParent = tray ? wuxm::VisualTreeHelper::GetParent(tray).try_as<wux::UIElement>() : nullptr;
     if (p.tray.get() != tray) {
+        RestoreDockedTrayTransform(p);
         p.traySizeChanged.revoke();
         p.tray = tray ? winrt::make_weak(tray) : nullptr;
         if (tray) {
@@ -4788,21 +4853,23 @@ void MeasureDockedTray(Plate& p, float pad) {
         }
     }
     p.trayAppliedX = p.trayAppliedY = NAN;
-    if (!tray || !row) {
+    if (!trayParent || !row) {
         p.trayRoom = 0;
         if (p.trayDivider) p.trayDivider.Visibility(Visibility::Collapsed);
         return;
     }
+    UseDockedTrayLayout(p, tray, panel);
     float trayWidth = (float)tray.ActualWidth();
     p.trayLeft = p.baseLeft + p.baseWidth - pad + g_size.dividerSpace;
     p.trayRoom = g_size.dividerSpace + trayWidth;
     p.baseWidth += p.trayRoom;
 
-    // Its layout spot: the right end of the taskbar's content, Windows' height
-    // (FixTrayRow), at the bottom. Moved to the dock's middle height.
-    auto content = tray.XamlRoot().Content().as<wux::FrameworkElement>();
-    float panelX = panel.TransformToVisual(content).TransformPoint({0, 0}).X;
-    p.trayShiftX = panelX + p.trayLeft - ((float)content.ActualWidth() - trayWidth);
+    // After rendering, TransformToVisual on the tray includes our translation.
+    // Map its arranged offset from the parent to measure the Windows layout slot.
+    auto trayOffset = tray.ActualOffset();
+    auto trayOrigin = trayParent.TransformToVisual(panel).TransformPoint({trayOffset.x, trayOffset.y});
+    p.trayShiftX = p.trayLeft - trayOrigin.X;
+    // FixTrayRow keeps the stock-height tray at the bottom of the taskbar.
     p.trayShiftY = p.top + g_size.dockHeight / 2 -
                    ((float)panel.ActualHeight() - (float)kStockTaskbarHeight / 2);
 
@@ -4822,7 +4889,8 @@ void PlaceDockedTray(Plate& p) {
     auto tray = p.tray.get();
     if (!tray || p.trayRoom <= 0) return;
     float grow = p.width > 0 ? (p.left + p.width) - (p.baseLeft + p.baseWidth) : 0;
-    float x = p.trayShiftX + grow, y = p.trayShiftY + p.hideY;
+    float x = p.trayShiftX + grow;
+    float y = p.trayShiftY + (p.traySlidesWithPanel ? 0 : p.hideY);
     if (std::fabs(x - p.trayAppliedX) < 0.25f && std::fabs(y - p.trayAppliedY) < 0.25f) return;
     Try([&] {
         SetTranslation(tray, x, y);
